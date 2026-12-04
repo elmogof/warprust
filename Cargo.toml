@@ -1,0 +1,30 @@
+[package]
+name = "warprust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Terminal ligera inspirada en Warp, escrita en Rust con foco en bajo consumo de RAM"
+repository = "https://github.com/elmogof/warprust"
+
+[dependencies]
+# Emulación VT + PTY multiplataforma (Unix pty / Windows ConPTY).
+alacritty_terminal = "0.26"
+# Ventana y eventos.
+winit = "0.30"
+# Framebuffer por CPU: sin GPU, sin drivers, sin shaders. Memoria mínima.
+softbuffer = "0.4"
+# Rasterizado de glifos.
+fontdue = "0.9"
+# Descubrimiento de fuentes del sistema.
+fontdb = "0.24"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+# Las dependencias optimizadas hacen que el modo debug sea usable.
+opt-level = 2
