@@ -1,0 +1,965 @@
+//! Comodidades de uso: selección con el ratón, Ctrl+clic en enlaces y rutas,
+//! arrastrar pestañas y grupos, avisos (toasts) y tooltips, ajustes sin
+//! editar TOML, recarga en vivo de config.toml, reabrir pestañas cerradas,
+//! zoom por panel y aviso de comandos largos terminados en segundo plano.
+//!
+//! Nada de esto gasta en reposo: los temporizadores (toast, tooltip) solo
+//! existen mientras hay algo que mostrar.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::TermMode;
+use notify::Watcher;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::window::UserAttentionType;
+
+use super::{App, UserEvent};
+use crate::blocks::VRow;
+use crate::commands::{Command, Item, Overlay, PromptPurpose};
+use crate::config::{self, Action};
+use crate::context;
+use crate::layout::{Axis, PaneId};
+use crate::theme::Theme;
+use crate::ui::Hit;
+use crate::workspace::PaneSpec;
+
+pub(super) const TOAST: Duration = Duration::from_secs(4);
+pub(super) const TOOLTIP: Duration = Duration::from_millis(550);
+const MAX_CLOSED: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragItem {
+    Tab(usize, usize),
+    Group(usize),
+}
+
+pub struct TabDrag {
+    pub item: DragItem,
+    pub start: (f64, f64),
+    pub active: bool,
+}
+
+/// Lo necesario para reabrir una pestaña cerrada.
+pub struct ClosedTab {
+    group: String,
+    name: Option<String>,
+    panes: Vec<PaneSpec>,
+}
+
+impl App {
+    // -------------------------------------------------------------------
+    // Selección de texto
+    // -------------------------------------------------------------------
+
+    /// Celda del panel bajo `(x, y)` (limitada al área visible).
+    fn pane_point(&self, id: PaneId, (x, y): (f64, f64)) -> Option<(Point, Side)> {
+        let p = self.panes.get(&id)?;
+        let (cw, ch) = (p.view.cell.0.max(1) as f64, p.view.cell.1.max(1) as f64);
+        let (ox, oy) = (p.view.origin.0 as f64, p.view.origin.1 as f64);
+        let rows = &p.view.rows;
+        if rows.is_empty() {
+            return None;
+        }
+        let r = ((y - oy) / ch).floor().clamp(0.0, (rows.len() - 1) as f64) as usize;
+        let term = p.session.term.lock();
+        let cols = term.columns();
+        let fx = ((x - ox) / cw).max(0.0);
+        let col = (fx.floor() as usize).min(cols - 1);
+        let side = if fx.fract() < 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        match rows[r] {
+            VRow::Line(l) => Some((Point::new(Line(l), Column(col)), side)),
+            VRow::Folded { .. } => None,
+        }
+    }
+
+    pub(super) fn start_selection(&mut self, id: PaneId, clicks: u8) {
+        let Some((point, side)) = self.pane_point(id, self.mouse) else {
+            return;
+        };
+        let kind = match clicks {
+            1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        if let Some(p) = self.panes.get(&id) {
+            let mut term = p.session.term.lock();
+            // Las aplicaciones a pantalla completa (vim, htop) también se
+            // pueden seleccionar: el ratón no se les reenvía.
+            term.selection = Some(Selection::new(kind, point, side));
+        }
+        self.selecting = Some(id);
+    }
+
+    pub(super) fn update_selection(&mut self) {
+        let Some(id) = self.selecting else { return };
+        let Some((point, side)) = self.pane_point(id, self.mouse) else {
+            return;
+        };
+        if let Some(p) = self.panes.get(&id)
+            && let Some(sel) = p.session.term.lock().selection.as_mut()
+        {
+            sel.update(point, side);
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn end_selection(&mut self) {
+        let Some(id) = self.selecting.take() else {
+            return;
+        };
+        let text = self.selection_text(id);
+        if text.is_none()
+            && let Some(p) = self.panes.get(&id)
+        {
+            p.session.term.lock().selection = None;
+        }
+        if self.config.copy_on_select
+            && let Some(text) = text
+            && let Some(c) = self.clipboard()
+        {
+            let _ = c.set_text(text);
+        }
+    }
+
+    pub(super) fn selection_text(&self, id: PaneId) -> Option<String> {
+        let p = self.panes.get(&id)?;
+        let term = p.session.term.lock();
+        term.selection.as_ref()?.to_range(&term)?;
+        term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
+    /// Copia la selección del panel con foco. `false` si no hay selección.
+    pub(super) fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.ws.focused().and_then(|id| self.selection_text(id)) else {
+            return false;
+        };
+        if let Some(c) = self.clipboard() {
+            match c.set_text(text) {
+                Ok(()) => self.notice = Some("Selección copiada".into()),
+                Err(e) => self.notice = Some(format!("No se pudo copiar: {e}")),
+            }
+        }
+        true
+    }
+
+    // -------------------------------------------------------------------
+    // Ctrl+clic: URLs y rutas archivo:línea
+    // -------------------------------------------------------------------
+
+    /// Abre el enlace o la ruta bajo el ratón. `false` si no hay nada.
+    pub(super) fn ctrl_click(&mut self, id: PaneId) -> bool {
+        let Some((point, _)) = self.pane_point(id, self.mouse) else {
+            return false;
+        };
+        let Some(p) = self.panes.get(&id) else {
+            return false;
+        };
+        let (line, hyperlink) = {
+            let term = p.session.term.lock();
+            let row = &term.grid()[point.line];
+            let link = row[point.column].hyperlink().map(|h| h.uri().to_string());
+            let text: String = (0..term.columns()).map(|c| row[Column(c)].c).collect();
+            (text, link)
+        };
+        let cwd = p.session.current_dir();
+        let target = hyperlink.or_else(|| token_at(&line, point.column.0));
+        let Some(target) = target else {
+            return false;
+        };
+        if is_url(&target) {
+            let url = if target.starts_with("www.") {
+                format!("https://{target}")
+            } else {
+                target
+            };
+            if let Err(e) = context::open_url(&url) {
+                self.notice = Some(format!("No se pudo abrir el navegador: {e}"));
+            }
+            return true;
+        }
+        let Some((path, line, col)) = parse_location(&target, cwd.as_deref()) else {
+            return false;
+        };
+        if path.is_dir() {
+            self.open_dir(path, false);
+        } else {
+            self.open_in_editor(&path, line, col);
+        }
+        true
+    }
+
+    fn open_in_editor(&mut self, path: &Path, line: u32, col: u32) {
+        let template = self
+            .config
+            .editor
+            .clone()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| "code -g {file}:{line}:{col}".into());
+        let file = path.display().to_string();
+        let args: Vec<String> = template
+            .split_whitespace()
+            .map(|a| {
+                a.replace("{file}", &file)
+                    .replace("{line}", &line.to_string())
+                    .replace("{col}", &col.to_string())
+            })
+            .collect();
+        if args.is_empty() {
+            return;
+        }
+        let mut cmd = if cfg!(windows) {
+            // `code` es un .cmd: hay que pasar por cmd.exe para encontrarlo.
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").args(&args);
+            c
+        } else {
+            let mut c = std::process::Command::new(&args[0]);
+            c.args(&args[1..]);
+            c
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let fallback = file.clone();
+        match cmd.spawn() {
+            // Si el editor no existe, se abre con el programa del sistema.
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    if !child.wait().is_ok_and(|s| s.success()) {
+                        let _ = context::open_url(&fallback);
+                    }
+                });
+            }
+            Err(_) => {
+                let _ = context::open_url(&fallback);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Arrastrar pestañas, grupos y bordes de paneles
+    // -------------------------------------------------------------------
+
+    pub(super) fn drag_move(&mut self) {
+        if let Some(k) = self.panel_drag {
+            let Some(r) = &self.running else { return };
+            let cw = r.ui.cell_width.max(1) as f64;
+            let left = if k == 0 {
+                0.0
+            } else if self.sidebar {
+                let m = crate::ui::Metrics::new(&r.ui, r.window.scale_factor())
+                    .panels(self.panel_cells);
+                m.sidebar_w as f64
+            } else {
+                0.0
+            };
+            let cells = ((self.mouse.0 - left) / cw).round().max(0.0) as u32;
+            let i = k as usize;
+            let cells = if i == 0 {
+                cells.clamp(12, 80)
+            } else {
+                cells.clamp(16, 100)
+            };
+            if self.panel_cells[i] != cells {
+                self.panel_cells[i] = cells;
+                self.request_redraw();
+            }
+            return;
+        }
+        if let Some(d) = self.tab_drag.as_mut() {
+            let (dx, dy) = (self.mouse.0 - d.start.0, self.mouse.1 - d.start.1);
+            if !d.active && dx * dx + dy * dy > 64.0 {
+                d.active = true;
+            }
+            if d.active {
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Suelta lo que se arrastraba. `true` si había algo.
+    pub(super) fn drag_end(&mut self) -> bool {
+        if self.panel_drag.take().is_some() {
+            self.dirty = true;
+            return true;
+        }
+        let Some(d) = self.tab_drag.take() else {
+            return false;
+        };
+        if !d.active {
+            return false;
+        }
+        let hit = self.hits.at(self.mouse.0, self.mouse.1);
+        match (d.item, hit) {
+            (DragItem::Tab(gi, ti), Some(Hit::Tab(g2, t2) | Hit::CloseTab(g2, t2))) => {
+                if (gi, ti) != (g2, t2) {
+                    self.ws.move_tab(gi, ti, g2, Some(t2));
+                }
+            }
+            (
+                DragItem::Tab(gi, ti),
+                Some(Hit::Group(g2) | Hit::GroupToggle(g2) | Hit::CloseGroup(g2)),
+            ) => {
+                if gi != g2 {
+                    self.ws.move_tab(gi, ti, g2, None);
+                }
+            }
+            (DragItem::Tab(gi, ti), Some(Hit::NewGroup)) => {
+                self.ws.select(gi, ti);
+                let name = self.ws.next_group_name();
+                self.ws.move_tab_to_new_group(name);
+            }
+            (DragItem::Tab(gi, ti), Some(Hit::Pane(id))) => {
+                let same = self
+                    .ws
+                    .groups
+                    .get(gi)
+                    .and_then(|g| g.tabs.get(ti))
+                    .is_some_and(|t| t.layout.panes().contains(&id));
+                if !same && !self.ws.merge_tab_into(gi, ti, id, Axis::Row) {
+                    self.notice =
+                        Some("Solo se pueden unir a un panel las pestañas de un panel".into());
+                }
+            }
+            (
+                DragItem::Group(gi),
+                Some(Hit::Group(g2) | Hit::GroupToggle(g2) | Hit::Tab(g2, _)),
+            ) => {
+                self.ws.move_group_to(gi, g2);
+            }
+            _ => {}
+        }
+        self.dirty = true;
+        self.update_title();
+        self.request_redraw();
+        true
+    }
+
+    /// Texto que acompaña al ratón mientras se arrastra.
+    pub(super) fn drag_label(&self) -> Option<String> {
+        let d = self.tab_drag.as_ref().filter(|d| d.active)?;
+        Some(match d.item {
+            DragItem::Tab(gi, ti) => {
+                if gi < self.ws.groups.len() && ti < self.ws.groups[gi].tabs.len() {
+                    format!("⇄ {}", self.tab_title(gi, ti))
+                } else {
+                    return None;
+                }
+            }
+            DragItem::Group(gi) => format!("⇅ {}", self.ws.groups.get(gi)?.name),
+        })
+    }
+
+    // -------------------------------------------------------------------
+    // Toasts, tooltips y temporizadores
+    // -------------------------------------------------------------------
+
+    /// Programa el próximo despertar solo si hay un toast o un tooltip
+    /// pendiente; si no, la aplicación duerme hasta el siguiente evento.
+    pub(super) fn schedule(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        match (&self.notice, &self.toast) {
+            (Some(n), Some((t, s))) if s == n => {
+                if now >= *t + TOAST {
+                    self.notice = None;
+                    self.toast = None;
+                    self.request_redraw();
+                } else {
+                    next = Some(*t + TOAST);
+                }
+            }
+            (Some(n), _) => {
+                self.toast = Some((now, n.clone()));
+                next = Some(now + TOAST);
+            }
+            (None, _) => self.toast = None,
+        }
+        if let Some((hit, t)) = self.hover
+            && hit.tooltip().is_some()
+            && !self.tooltip_shown
+        {
+            let due = t + TOOLTIP;
+            if now >= due {
+                self.tooltip_shown = true;
+                self.request_redraw();
+            } else {
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
+        }
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    /// Lleva la cuenta de lo que hay bajo el ratón para los tooltips.
+    pub(super) fn track_hover(&mut self) {
+        let hit = self.hits.at(self.mouse.0, self.mouse.1);
+        if self.hover.map(|(h, _)| h) != hit {
+            if self.tooltip_shown {
+                self.request_redraw();
+            }
+            self.tooltip_shown = false;
+            self.hover = hit.map(|h| (h, Instant::now()));
+        }
+        // Barra de desplazamiento: se ve con el ratón encima del panel.
+        let (pane, block) = match hit {
+            Some(Hit::Pane(id)) => (Some(id), self.block_at(id)),
+            Some(Hit::BlockFilter(id, b) | Hit::BlockMenu(id, b)) => (Some(id), Some((id, b))),
+            _ => (None, None),
+        };
+        if pane != self.hover_pane || block != self.hover_block {
+            self.hover_pane = pane;
+            self.hover_block = block;
+            self.request_redraw();
+        }
+    }
+
+    /// Bloque de la fila bajo el ratón.
+    fn block_at(&self, id: PaneId) -> Option<(PaneId, u32)> {
+        let p = self.panes.get(&id)?;
+        let dy = self.mouse.1 as i32 - p.view.origin.1;
+        if dy < 0 || p.view.cell.1 == 0 {
+            return None;
+        }
+        let row = dy as usize / p.view.cell.1 as usize;
+        p.view
+            .row_blocks
+            .get(row)
+            .copied()
+            .flatten()
+            .map(|b| (id, b))
+    }
+
+    /// Texto del tooltip si toca mostrarlo.
+    pub(super) fn tooltip_text(&self) -> Option<String> {
+        if !self.tooltip_shown || self.overlay.is_some() || self.tab_drag.is_some() {
+            return None;
+        }
+        let (hit, _) = self.hover?;
+        let (text, action) = hit.tooltip()?;
+        Some(match action.and_then(|a| self.keymap.hint(a)) {
+            Some(k) => format!("{text}  ({k})"),
+            None => text.to_string(),
+        })
+    }
+
+    // -------------------------------------------------------------------
+    // Comandos terminados en segundo plano
+    // -------------------------------------------------------------------
+
+    pub(super) fn check_finished(&mut self, id: PaneId) {
+        let visible = self.is_visible(id) && self.window_focused;
+        let hidden_tab = !self.is_visible(id);
+        let Some(p) = self.panes.get_mut(&id) else {
+            return;
+        };
+        let report = p.session.report();
+        if report.commands == p.view.seen_commands {
+            return;
+        }
+        p.view.seen_commands = report.commands;
+        if visible {
+            return;
+        }
+        let code = report.last_exit.unwrap_or(0);
+        let last = p.session.blocks.lock().ok().and_then(|l| {
+            l.blocks
+                .back()
+                .map(|b| (b.command.clone(), b.duration.unwrap_or_default()))
+        });
+        if code != 0 && hidden_tab {
+            self.errors.insert(id);
+        }
+        let Some((cmd, dur)) = last else { return };
+        let limit = self.config.notify_after;
+        if limit == 0 || dur < Duration::from_secs(limit) {
+            return;
+        }
+        let cmd: String = cmd.chars().take(40).collect();
+        let place = match self.ws.find(id) {
+            Some((g, t)) => format!(" en «{}»", self.tab_title(g, t)),
+            None => String::new(),
+        };
+        let took = crate::renderer::format_duration(dur);
+        self.notice = Some(if code == 0 {
+            format!("✓ «{cmd}» terminó{place} · {took}")
+        } else {
+            format!("✗ «{cmd}» falló (código {code}){place} · {took}")
+        });
+        if !self.window_focused
+            && let Some(r) = &self.running
+        {
+            r.window
+                .request_user_attention(Some(UserAttentionType::Informational));
+        }
+        self.request_redraw();
+    }
+
+    /// Segunda línea de la tarjeta de una pestaña: la rama git (como Warp)
+    /// o, fuera de un repositorio, la carpeta.
+    pub(super) fn tab_subtitle(&mut self, gi: usize, ti: usize) -> String {
+        let Some(id) = self
+            .ws
+            .groups
+            .get(gi)
+            .and_then(|g| g.tabs.get(ti))
+            .map(|t| t.focus)
+        else {
+            return String::new();
+        };
+        let Some(dir) = self.panes.get(&id).and_then(|p| p.session.current_dir()) else {
+            return String::new();
+        };
+        if let Some(root) = crate::git::find_root(&dir) {
+            let fresh = self
+                .branch_cache
+                .get(&root)
+                .is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(3));
+            if !fresh {
+                let b = read_branch(&root);
+                self.branch_cache.insert(root.clone(), (Instant::now(), b));
+            }
+            if let Some((_, Some(b))) = self.branch_cache.get(&root) {
+                return format!("⎇ {b}");
+            }
+        }
+        crate::context::display_path(&dir)
+    }
+
+    // -------------------------------------------------------------------
+    // Búsqueda de pestañas (barra lateral)
+    // -------------------------------------------------------------------
+
+    /// Teclas mientras se escribe en la búsqueda de pestañas.
+    pub(super) fn tab_search_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        use winit::keyboard::{Key, NamedKey};
+        let Some(q) = self.tab_search.as_mut() else {
+            return false;
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.tab_search = None,
+            Key::Named(NamedKey::Backspace) => {
+                q.pop();
+            }
+            Key::Named(NamedKey::Enter) => {
+                let q = q.clone();
+                self.tab_search = None;
+                if let Some((gi, ti)) = self.first_tab_match(&q) {
+                    self.ws.select(gi, ti);
+                    self.update_title();
+                    self.sync_context(false);
+                }
+            }
+            _ => {
+                if let Some(t) = &event.text
+                    && !self.modifiers.control_key()
+                {
+                    q.extend(t.chars().filter(|c| !c.is_control()));
+                }
+            }
+        }
+        self.request_redraw();
+        true
+    }
+
+    fn first_tab_match(&self, q: &str) -> Option<(usize, usize)> {
+        let q = q.trim();
+        let mut best: Option<(i32, usize, usize)> = None;
+        for (gi, g) in self.ws.groups.iter().enumerate() {
+            let gs = crate::commands::fuzzy_score(q, &g.name);
+            for ti in 0..g.tabs.len() {
+                let score = crate::commands::fuzzy_score(q, &self.tab_title(gi, ti)).or(gs);
+                if let Some(sc) = score
+                    && best.is_none_or(|(b, ..)| sc > b)
+                {
+                    best = Some((sc, gi, ti));
+                }
+            }
+        }
+        best.map(|(_, g, t)| (g, t))
+    }
+
+    // -------------------------------------------------------------------
+    // Ajustes y recarga en vivo
+    // -------------------------------------------------------------------
+
+    pub(super) fn open_settings(&mut self, selected: usize) {
+        let c = &self.config;
+        let check = |b: bool| if b { "[x]" } else { "[ ]" };
+        let toggle = |label: &str, key: &str, v: bool| Item {
+            label: format!("{} {label}", check(v)),
+            hint: String::new(),
+            command: Command::Setting(key.into(), (!v).to_string()),
+        };
+        let size = c.font_size.round() as i32;
+        let next_notify = match c.notify_after {
+            0 => 5,
+            1..=5 => 10,
+            6..=10 => 30,
+            11..=30 => 60,
+            _ => 0,
+        };
+        let notify = if c.notify_after == 0 {
+            "nunca".to_string()
+        } else {
+            format!("{} s", c.notify_after)
+        };
+        let items = vec![
+            Item {
+                label: format!("Tema: {}…", self.theme.name),
+                hint: String::new(),
+                command: Command::ThemeMenu,
+            },
+            Item {
+                label: format!("Tamaño de letra: {size} → {}", size + 1),
+                hint: "más grande".into(),
+                command: Command::Setting("font_size".into(), format!("{}.0", size + 1)),
+            },
+            Item {
+                label: format!("Tamaño de letra: {size} → {}", (size - 1).max(6)),
+                hint: "más pequeña".into(),
+                command: Command::Setting("font_size".into(), format!("{}.0", (size - 1).max(6))),
+            },
+            Item {
+                label: format!(
+                    "Fuente: {}…",
+                    c.font_family.as_deref().unwrap_or("automática")
+                ),
+                hint: String::new(),
+                command: Command::FontPrompt,
+            },
+            toggle("Barra lateral de grupos", "sidebar", self.sidebar),
+            toggle("Barra de estado", "status_bar", c.status_bar),
+            toggle(
+                "Confirmar antes de cerrar",
+                "confirm_close",
+                c.confirm_close,
+            ),
+            toggle("Copiar al seleccionar", "copy_on_select", c.copy_on_select),
+            toggle(
+                "Selector al escribir cd, code, git switch, npm run",
+                "picker",
+                c.picker,
+            ),
+            toggle(
+                "Clic derecho pega (sin menú)",
+                "right_click_paste",
+                c.right_click_paste,
+            ),
+            toggle(
+                "Avisar al pegar varias líneas",
+                "warn_multiline_paste",
+                c.warn_multiline_paste,
+            ),
+            toggle(
+                "Restaurar la sesión al abrir",
+                "restore_session",
+                c.restore_session,
+            ),
+            Item {
+                label: format!("Avisar de comandos largos: {notify}"),
+                hint: "cambiar".into(),
+                command: Command::Setting("notify_after".into(), next_notify.to_string()),
+            },
+            Item {
+                label: "Abrir config.toml".into(),
+                hint: "atajos, shell, extras".into(),
+                command: Command::OpenPath(config::config_path()),
+            },
+        ];
+        let mut ov = Overlay::list(items, "Ajustes · Enter cambia, Esc cierra");
+        ov.select_index(selected);
+        self.overlay = Some(ov);
+    }
+
+    pub(super) fn run_setting(&mut self, key: String, value: String) {
+        let selected = match &self.overlay {
+            Some(Overlay::Palette { selected, .. }) => *selected,
+            _ => 0,
+        };
+        if key == "sidebar" {
+            self.sidebar = value == "true";
+            self.dirty = true;
+        }
+        self.config_written = Some(Instant::now());
+        match config::save_key(&key, &value) {
+            Ok(()) => {
+                self.reload_config();
+                self.notice = Some("Ajuste guardado en config.toml".into());
+            }
+            Err(e) => self.notice = Some(format!("No se pudo guardar: {e}")),
+        }
+        self.open_settings(selected);
+    }
+
+    pub(super) fn theme_menu(&mut self) {
+        let items = Theme::available(&config::themes_dir())
+            .into_iter()
+            .map(|name| Item {
+                hint: if name == self.theme.name {
+                    "actual".into()
+                } else {
+                    String::new()
+                },
+                label: name.clone(),
+                command: Command::Theme(name),
+            })
+            .collect();
+        self.overlay = Some(Overlay::list(items, "Elige un tema"));
+    }
+
+    pub(super) fn font_prompt(&mut self) {
+        self.overlay = Some(Overlay::prompt(
+            "Fuente (p. ej. CaskaydiaCove Nerd Font Mono; vacío = automática)",
+            self.config.font_family.clone().unwrap_or_default(),
+            PromptPurpose::FontFamily,
+        ));
+    }
+
+    pub(super) fn save_font(&mut self, name: String) {
+        self.config_written = Some(Instant::now());
+        let value = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+        match config::save_key("font_family", &value) {
+            Ok(()) => self.reload_config(),
+            Err(e) => self.notice = Some(format!("No se pudo guardar: {e}")),
+        }
+    }
+
+    /// Vigila config.toml y los temas para aplicar los cambios al guardar.
+    pub(super) fn watch_config(&mut self) {
+        let proxy = self.proxy.clone();
+        let mut w = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            if !(ev.kind.is_modify() || ev.kind.is_create()) {
+                return;
+            }
+            let relevant = ev.paths.iter().any(|p| {
+                p.file_name().is_some_and(|n| n == "config.toml")
+                    || p.parent()
+                        .and_then(|d| d.file_name())
+                        .is_some_and(|d| d == "themes")
+            });
+            if relevant {
+                let _ = proxy.send_event(UserEvent::ConfigChanged);
+            }
+        }) {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let dir = config::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = w.watch(&dir, notify::RecursiveMode::NonRecursive);
+        let themes = config::themes_dir();
+        if themes.is_dir() {
+            let _ = w.watch(&themes, notify::RecursiveMode::NonRecursive);
+        }
+        self.config_watch = Some(w);
+    }
+
+    pub(super) fn on_config_changed(&mut self) {
+        // Lo que acabamos de guardar nosotros ya está aplicado.
+        if self
+            .config_written
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+        {
+            return;
+        }
+        self.config_written = Some(Instant::now());
+        self.reload_config();
+        self.request_redraw();
+    }
+
+    // -------------------------------------------------------------------
+    // Reabrir pestañas cerradas
+    // -------------------------------------------------------------------
+
+    pub(super) fn remember_tab(&mut self, gi: usize, ti: usize) {
+        let Some(g) = self.ws.groups.get(gi) else {
+            return;
+        };
+        let Some(tab) = g.tabs.get(ti) else { return };
+        let panes = tab
+            .layout
+            .panes()
+            .iter()
+            .filter_map(|id| self.panes.get(id))
+            .map(|p| PaneSpec {
+                cwd: p.session.current_dir().or_else(|| p.spec.cwd.clone()),
+                ..p.spec.clone()
+            })
+            .collect::<Vec<_>>();
+        if panes.is_empty() {
+            return;
+        }
+        self.closed_tabs.push(ClosedTab {
+            group: g.name.clone(),
+            name: tab.name.clone(),
+            panes,
+        });
+        if self.closed_tabs.len() > MAX_CLOSED {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    pub(super) fn reopen_tab(&mut self) {
+        let Some(c) = self.closed_tabs.pop() else {
+            self.notice = Some("No hay pestañas cerradas que reabrir".into());
+            return;
+        };
+        let mut specs = c.panes.into_iter();
+        let Some(first) = specs.next().and_then(|s| self.spawn_pane(s)) else {
+            return;
+        };
+        match self.ws.groups.iter().position(|g| g.name == c.group) {
+            Some(gi) => {
+                let ti = self.ws.groups[gi].active_tab;
+                self.ws.select(gi, ti);
+                self.ws.add_tab(first);
+            }
+            None => {
+                self.ws.add_group(c.group, first);
+            }
+        }
+        if let Some(t) = self.ws.tab_mut() {
+            t.name = c.name;
+        }
+        for spec in specs {
+            if let Some(id) = self.spawn_pane(spec) {
+                self.ws.split(id, Axis::Row);
+            }
+        }
+        self.dirty = true;
+        self.update_title();
+    }
+
+    // -------------------------------------------------------------------
+    // Zoom por panel
+    // -------------------------------------------------------------------
+
+    pub(super) fn pane_zoom(&mut self, action: Action) {
+        let Some(p) = self.ws.focused().and_then(|id| self.panes.get_mut(&id)) else {
+            return;
+        };
+        p.view.zoom = match action {
+            Action::PaneZoomIn => (p.view.zoom + 1).min(15),
+            Action::PaneZoomOut => (p.view.zoom - 1).max(-6),
+            _ => 0,
+        };
+        self.notice = Some(format!("Zoom del panel: {} %", 100 + p.view.zoom * 10));
+    }
+
+    /// ¿El panel está en pantalla completa (vim, htop...)?
+    pub(super) fn pane_is_alt(&self, id: PaneId) -> bool {
+        self.panes
+            .get(&id)
+            .is_some_and(|p| p.session.term.lock().mode().contains(TermMode::ALT_SCREEN))
+    }
+}
+
+/// Rama actual leyendo `.git/HEAD` (sin lanzar git).
+pub(super) fn read_branch(root: &Path) -> Option<String> {
+    let git = root.join(".git");
+    let head_file = if git.is_file() {
+        // Worktree: «gitdir: <ruta>».
+        let text = std::fs::read_to_string(&git).ok()?;
+        PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim()).join("HEAD")
+    } else {
+        git.join("HEAD")
+    };
+    let head = std::fs::read_to_string(head_file).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(b) => Some(b.to_string()),
+        None => Some(head.chars().take(7).collect()),
+    }
+}
+
+fn is_url(s: &str) -> bool {
+    [
+        "http://", "https://", "file://", "ftp://", "mailto:", "www.",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+}
+
+/// Palabra «enlazable» alrededor de la columna `col`.
+fn token_at(line: &str, col: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if col >= chars.len() {
+        return None;
+    }
+    let stop = |c: char| c.is_whitespace() || "\"'`<>|()[]{}".contains(c);
+    if stop(chars[col]) {
+        return None;
+    }
+    let mut a = col;
+    while a > 0 && !stop(chars[a - 1]) {
+        a -= 1;
+    }
+    let mut b = col;
+    while b + 1 < chars.len() && !stop(chars[b + 1]) {
+        b += 1;
+    }
+    let t: String = chars[a..=b].iter().collect();
+    let t = t.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// `ruta[:línea[:columna]]` → ruta absoluta existente y posición.
+fn parse_location(s: &str, cwd: Option<&Path>) -> Option<(PathBuf, u32, u32)> {
+    let mut rest = s;
+    let mut nums = Vec::new();
+    while nums.len() < 2 {
+        match rest.rsplit_once(':') {
+            Some((head, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+                nums.push(n.parse::<u32>().ok()?);
+                rest = head;
+            }
+            _ => break,
+        }
+    }
+    nums.reverse();
+    let (line, col) = (
+        nums.first().copied().unwrap_or(1),
+        nums.get(1).copied().unwrap_or(1),
+    );
+    let rest = rest.strip_prefix("file://").unwrap_or(rest);
+    let path = if let Some(home) = rest.strip_prefix("~/") {
+        PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?)
+            .join(home)
+    } else {
+        let p = PathBuf::from(rest);
+        if p.is_absolute() { p } else { cwd?.join(p) }
+    };
+    path.exists().then_some((path, line, col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_links_and_locations() {
+        let l = "error en src/main.rs:42:7, ver https://x.dev/a.";
+        assert_eq!(token_at(l, 12).as_deref(), Some("src/main.rs:42:7"));
+        assert_eq!(token_at(l, 35).as_deref(), Some("https://x.dev/a"));
+        assert_eq!(token_at(l, 5), None);
+        let dir = std::env::current_dir().unwrap();
+        let (p, line, col) = parse_location("Cargo.toml:3:2", Some(&dir)).unwrap();
+        assert!(p.ends_with("Cargo.toml"));
+        assert_eq!((line, col), (3, 2));
+        assert!(parse_location("no-existe.rs:1", Some(&dir)).is_none());
+    }
+}

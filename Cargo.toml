@@ -17,6 +17,20 @@ softbuffer = "0.4"
 fontdue = "0.9"
 # Descubrimiento de fuentes del sistema.
 fontdb = "0.24"
+# Configuración (config.toml), temas y estado de la sesión (state.toml).
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+# Solo para envolver el PTY y leer OSC 7 / OSC 9;9 (directorio actual del shell).
+# Es la misma versión que ya usa alacritty_terminal: no añade código.
+polling = "3"
+# Fase 2: git sin lanzar procesos (solo lectura: estado, revisiones, sin red ni hilos extra).
+gix = { version = "0.91", default-features = false, features = ["status", "revision", "sha1"] }
+# Vigilancia de carpetas (explorador y .git) con las APIs nativas de cada sistema.
+notify = "9"
+# Leer `engines.node` de package.json.
+serde_json = "1"
+# Fase 3: portapapeles (copiar bloques, pegar). Sin imágenes: solo texto.
+arboard = { version = "3", default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -28,3 +42,7 @@ strip = true
 [profile.dev.package."*"]
 # Las dependencias optimizadas hacen que el modo debug sea usable.
 opt-level = 2
+
+# Icono del .exe en Windows (solo al compilar; no entra en el binario como código).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

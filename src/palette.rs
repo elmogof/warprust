@@ -1,26 +1,17 @@
-//! Paleta de colores por defecto y resolución de colores de celda.
+//! Tabla de colores del terminal (a partir del tema) y resolución de colores de celda.
 
 use alacritty_terminal::term::color::{COUNT, Colors};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
-/// Tema oscuro por defecto (16 colores ANSI + fg/bg/cursor).
-const ANSI: [u32; 16] = [
-    0x1e1e2e, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5,
-    0xbac2de, // normales
-    0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5,
-    0xa6adc8, // brillantes
-];
-pub const FOREGROUND: u32 = 0xcdd6f4;
-pub const BACKGROUND: u32 = 0x181825;
-pub const CURSOR: u32 = 0xf5e0dc;
+use crate::theme::Theme;
 
 /// Tabla completa de 269 colores (ver `alacritty_terminal::term::color`).
 pub struct Palette([u32; COUNT]);
 
 impl Palette {
-    pub fn new() -> Self {
+    pub fn new(theme: &Theme) -> Self {
         let mut p = [0u32; COUNT];
-        p[..16].copy_from_slice(&ANSI);
+        p[..16].copy_from_slice(&theme.ansi);
 
         // Cubo 6x6x6 (16..232).
         let steps = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
@@ -37,13 +28,13 @@ impl Palette {
             p[232 + i] = rgb(v, v, v);
         }
 
-        p[NamedColor::Foreground as usize] = FOREGROUND;
-        p[NamedColor::Background as usize] = BACKGROUND;
-        p[NamedColor::Cursor as usize] = CURSOR;
-        p[NamedColor::BrightForeground as usize] = FOREGROUND;
-        p[NamedColor::DimForeground as usize] = dim(FOREGROUND);
+        p[NamedColor::Foreground as usize] = theme.foreground;
+        p[NamedColor::Background as usize] = theme.background;
+        p[NamedColor::Cursor as usize] = theme.cursor;
+        p[NamedColor::BrightForeground as usize] = theme.foreground;
+        p[NamedColor::DimForeground as usize] = dim(theme.foreground);
         for i in 0..8 {
-            p[NamedColor::DimBlack as usize + i] = dim(ANSI[i]);
+            p[NamedColor::DimBlack as usize + i] = dim(theme.ansi[i]);
         }
         Self(p)
     }
@@ -56,6 +47,11 @@ impl Palette {
             Color::Named(n) => self.indexed(n as usize, overrides),
             Color::Indexed(i) => self.indexed(i as usize, overrides),
         }
+    }
+
+    /// Fondo por defecto, respetando un posible OSC 11 de la aplicación.
+    pub fn background(&self, overrides: &Colors) -> u32 {
+        self.indexed(NamedColor::Background as usize, overrides)
     }
 
     fn indexed(&self, idx: usize, overrides: &Colors) -> u32 {

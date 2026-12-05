@@ -3,22 +3,23 @@
 //! El PTY se lee en un hilo propio (el `EventLoop` de alacritty_terminal), que
 //! actualiza el `Term` protegido por un `FairMutex` y avisa a la UI mediante
 //! un `EventListener`. La UI solo bloquea el mutex para dibujar.
+//!
+//! El bucle del PTY ([`crate::pty`]) mira de pasada los bytes que llegan del
+//! shell para detectar el directorio actual (OSC 7 y OSC 9;9) y el ciclo de
+//! cada comando (OSC 133), con el que se construyen los bloques.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::tty;
 
-/// Líneas de historial por sesión. Cada celda ocupa ~24 bytes, así que es el
-/// principal factor de RAM: 5 000 líneas x 120 columnas ≈ 14 MB en el peor caso
-/// (el grid crece bajo demanda, una sesión vacía ocupa mucho menos).
-pub const SCROLLBACK_LINES: usize = 5_000;
+pub use crate::pty::ShellReport;
+use crate::pty::{Hooks, Msg, PtyLoop, PtySender, SharedBlocks, SharedReport};
 
 /// Tamaño de la rejilla en celdas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,12 +48,25 @@ pub struct SessionOptions {
     pub shell: Option<(String, Vec<String>)>,
     /// Directorio inicial.
     pub working_directory: Option<PathBuf>,
+    /// Líneas de historial. Cada celda ocupa ~24 bytes, así que es el
+    /// principal factor de RAM por sesión (el grid crece bajo demanda).
+    pub scrollback: usize,
+    /// Enseñar a PowerShell a informar de su directorio (OSC 9;9).
+    pub shell_integration: bool,
 }
 
 pub struct Session<L: EventListener> {
     pub term: Arc<FairMutex<Term<L>>>,
-    sender: EventLoopSender,
+    sender: PtySender,
     size: GridSize,
+    report: SharedReport,
+    /// Bloques de la sesión. Orden de bloqueo: siempre `term` antes que
+    /// `blocks` (el hilo del PTY los toma así).
+    pub blocks: SharedBlocks,
+    integrated: bool,
+    start_dir: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pid: u32,
 }
 
 impl<L: EventListener + Clone + Send + 'static> Session<L> {
@@ -64,33 +78,57 @@ impl<L: EventListener + Clone + Send + 'static> Session<L> {
         id: u64,
     ) -> std::io::Result<Self> {
         let config = Config {
-            scrolling_history: SCROLLBACK_LINES,
+            scrolling_history: opts.scrollback,
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
 
+        let start_dir = opts.working_directory.clone().filter(|d| d.is_dir());
+        let launch = crate::shell::launch(opts.shell.as_ref(), opts.shell_integration);
+        let integrated = launch.integrated;
         let pty_opts = tty::Options {
-            shell: opts.shell.map(|(prog, args)| tty::Shell::new(prog, args)),
-            working_directory: opts.working_directory,
+            shell: launch.shell,
+            working_directory: start_dir.clone(),
             drain_on_exit: true,
-            env: Default::default(),
+            env: launch.env.into_iter().collect(),
             #[cfg(windows)]
             escape_args: true,
         };
         let pty = tty::new(&pty_opts, window_size(size, cell), id)?;
+        #[cfg(target_os = "linux")]
+        let pid = pty.child().id();
 
-        let event_loop = EventLoop::new(Arc::clone(&term), listener, pty, true, false)?;
+        let report = SharedReport::default();
+        let blocks = SharedBlocks::default();
+        #[allow(unused_mut)]
+        let mut hooks = Hooks::new(Arc::clone(&report), Arc::clone(&blocks), start_dir.clone());
+        #[cfg(target_os = "linux")]
+        {
+            hooks.pid = pid;
+        }
+
+        let event_loop = PtyLoop::new(Arc::clone(&term), listener, pty, hooks)?;
         let sender = event_loop.channel();
-        event_loop.spawn();
+        event_loop.spawn()?;
 
-        Ok(Self { term, sender, size })
+        Ok(Self {
+            term,
+            sender,
+            size,
+            report,
+            blocks,
+            integrated,
+            start_dir,
+            #[cfg(target_os = "linux")]
+            pid,
+        })
     }
 }
 
 impl<L: EventListener> Session<L> {
     /// Envía bytes (teclado, pegado, respuestas) al proceso hijo.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        let _ = self.sender.send(Msg::Input(bytes.into()));
+        self.sender.send(Msg::Input(bytes.into()));
     }
 
     /// Redimensiona el emulador y notifica al PTY (SIGWINCH / ResizePseudoConsole).
@@ -100,13 +138,37 @@ impl<L: EventListener> Session<L> {
         }
         self.size = size;
         self.term.lock().resize(size);
-        let _ = self.sender.send(Msg::Resize(window_size(size, cell)));
+        self.sender.send(Msg::Resize(window_size(size, cell)));
+    }
+
+    /// Directorio actual del shell, lo mejor que se puede saber:
+    /// `/proc` en Linux, si no lo último que el shell anunció (OSC 7 / 9;9),
+    /// y si no el directorio con el que se lanzó.
+    pub fn current_dir(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if let Ok(p) = std::fs::read_link(format!("/proc/{}/cwd", self.pid)) {
+            return Some(p);
+        }
+        if let Some(d) = self.report.lock().ok().and_then(|r| r.dir.clone()) {
+            return Some(d);
+        }
+        self.start_dir.clone()
+    }
+
+    /// ¿El shell avisará cuando esté listo (OSC 133)?
+    pub fn integrated(&self) -> bool {
+        self.integrated
+    }
+
+    /// Último código de salida y número de comandos terminados.
+    pub fn report(&self) -> ShellReport {
+        self.report.lock().map(|r| r.clone()).unwrap_or_default()
     }
 }
 
 impl<L: EventListener> Drop for Session<L> {
     fn drop(&mut self) {
-        let _ = self.sender.send(Msg::Shutdown);
+        self.sender.send(Msg::Shutdown);
     }
 }
 
@@ -167,6 +229,8 @@ mod tests {
                     vec!["-c".into(), "echo hola-warprust".into()],
                 )),
                 working_directory: None,
+                scrollback: 1000,
+                shell_integration: false,
             },
             GridSize {
                 columns: 80,
@@ -189,5 +253,88 @@ mod tests {
                 "la salida del comando no llegó al grid"
             );
         }
+    }
+
+    fn wait_for(rx: &mpsc::Receiver<()>, what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(100));
+            assert!(Instant::now() < deadline, "no llegó: {what}");
+        }
+    }
+
+    /// Lanza un shell interactivo con la integración y comprueba los bloques.
+    fn check_shell(path: &str) {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("{path} no está instalado: se omite");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let session = Session::spawn(
+            SessionOptions {
+                shell: Some((path.into(), vec![])),
+                working_directory: Some(std::env::temp_dir()),
+                scrollback: 1000,
+                shell_integration: true,
+            },
+            GridSize {
+                columns: 80,
+                lines: 24,
+            },
+            (8, 16),
+            Tx(tx),
+            2,
+        )
+        .expect("spawn");
+        let finished = |n: u64| session.report().commands >= n;
+        session.write(b"echo hola-bloque\r".as_slice());
+        wait_for(&rx, "echo", || finished(1));
+        session.write(b"false\r".as_slice());
+        wait_for(&rx, "false", || finished(2));
+
+        // Mismo orden de bloqueo que el hilo del PTY: primero el terminal.
+        let term = session.term.lock();
+        let log = session.blocks.lock().unwrap();
+        let cmds: Vec<_> = log
+            .blocks
+            .iter()
+            .map(|b| (b.command.clone(), b.exit))
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                ("echo hola-bloque".to_string(), Some(0)),
+                ("false".to_string(), Some(1))
+            ],
+            "{path}"
+        );
+        assert_eq!(
+            crate::blocks::block_output(&*term, log.blocks[0].id).as_deref(),
+            Some("hola-bloque"),
+            "{path}"
+        );
+        drop(log);
+        drop(term);
+        assert_eq!(session.report().last_exit, Some(1));
+        assert_eq!(
+            session.report().dir.map(|d| d.canonicalize().unwrap()),
+            Some(std::env::temp_dir().canonicalize().unwrap()),
+            "{path}: OSC 7"
+        );
+    }
+
+    #[test]
+    fn bash_integration_builds_blocks() {
+        check_shell("/bin/bash");
+    }
+
+    #[test]
+    fn zsh_integration_builds_blocks() {
+        check_shell("/usr/bin/zsh");
+    }
+
+    #[test]
+    fn fish_integration_builds_blocks() {
+        check_shell("/usr/bin/fish");
     }
 }
