@@ -30,6 +30,8 @@ pub struct Config {
     pub sidebar: bool,
     /// Barra inferior con carpeta, rama, Node y resultado del último comando.
     pub status_bar: bool,
+    /// RAM de cada pestaña (su shell y todo lo que lanza) y de warprust.
+    pub show_memory: bool,
     /// Pedir confirmación antes de cerrar grupos, pestañas y paneles.
     pub confirm_close: bool,
     /// Copiar al portapapeles el texto que se selecciona con el ratón.
@@ -75,6 +77,7 @@ impl Default for Config {
             restore_session: true,
             sidebar: true,
             status_bar: true,
+            show_memory: true,
             confirm_close: true,
             copy_on_select: true,
             right_click_paste: false,
@@ -194,6 +197,7 @@ const DEFAULT_CONFIG: &str = r#"# Configuración de warprust. Todas las claves s
 # restore_session = true
 # sidebar = true
 # status_bar = true
+# show_memory = true    # RAM de cada pestaña (shell + node, java…) y de warprust
 # confirm_close = true   # preguntar antes de cerrar grupos, pestañas y paneles
 # copy_on_select = true  # seleccionar con el ratón copia al portapapeles
 # right_click_paste = false   # true: clic derecho en un panel pega en lugar de abrir el menú

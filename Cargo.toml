@@ -43,6 +43,16 @@ strip = true
 # Las dependencias optimizadas hacen que el modo debug sea usable.
 opt-level = 2
 
+# RAM por pestaña en Windows: lista de procesos y memoria de cada uno.
+# Misma versión que ya usa alacritty_terminal: no añade crates nuevos.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
 # Icono del .exe en Windows (solo al compilar; no entra en el binario como código).
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
