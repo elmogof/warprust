@@ -21,6 +21,7 @@ mod launch;
 mod layout;
 mod palette;
 mod picker;
+mod procmem;
 mod pty;
 mod renderer;
 mod shell;

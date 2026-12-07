@@ -62,6 +62,8 @@ pub enum UserEvent {
     Extra(Box<crate::extras::Done>),
     /// config.toml o un tema cambiaron en disco.
     ConfigChanged,
+    /// Nueva medición de RAM por pestaña.
+    Mem(Box<crate::procmem::Snapshot>),
 }
 
 /// Puente `alacritty_terminal` → winit. Es `Clone + Send` para usarse en el hilo del PTY.
@@ -180,6 +182,9 @@ pub struct App {
     tab_search: Option<String>,
     /// Rama de cada repositorio (para las tarjetas de pestaña), refrescada cada pocos segundos.
     branch_cache: HashMap<PathBuf, (Instant, Option<String>)>,
+    /// Hilo que mide la RAM de cada shell y sus hijos, y su última medición.
+    mem: crate::procmem::Monitor,
+    mem_snap: crate::procmem::Snapshot,
 }
 
 impl App {
@@ -259,6 +264,13 @@ impl App {
             pk: Default::default(),
             tab_search: None,
             branch_cache: HashMap::new(),
+            mem: {
+                let proxy = event_loop.create_proxy();
+                crate::procmem::Monitor::spawn(move |s| {
+                    proxy.send_event(UserEvent::Mem(Box::new(s))).is_ok()
+                })
+            },
+            mem_snap: Default::default(),
             search: None,
             clipboard: None,
             launches: None,
@@ -1351,6 +1363,8 @@ impl App {
                     .collect()
             })
             .collect();
+        let mem_labels = self.sync_memory();
+        let mem_status = self.status_memory();
         let nerd = self.running.as_mut().is_some_and(|r| r.ui.has('\u{F024B}'));
         let drag_label = self.drag_label();
         let tooltip = self.tooltip_text();
@@ -1572,6 +1586,7 @@ impl App {
             explorer_open: dev.open,
             tab_query: tab_search.as_deref(),
             subtitles: &subtitles,
+            mem: &mem_labels,
         };
         ui::draw_topbar(&mut frame, &m, chrome.topbar, &view, hits);
         if let Some(area) = chrome.sidebar {
@@ -1603,6 +1618,7 @@ impl App {
                 git: dev.ctx_git(),
                 node: dev.ctx_node.as_deref(),
                 last_exit,
+                mem: mem_status.as_ref(),
                 theme,
                 accent,
             };
@@ -1680,6 +1696,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Git(info) => self.on_git(*info),
             UserEvent::Fs(paths) => self.on_fs(paths),
             UserEvent::Extra(done) => self.on_extra(*done),
+            UserEvent::Mem(snap) => {
+                self.mem_snap = *snap;
+                if self.config.show_memory {
+                    self.request_redraw();
+                }
+            }
         }
     }
 

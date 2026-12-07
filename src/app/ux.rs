@@ -389,7 +389,7 @@ impl App {
             (None, _) => self.toast = None,
         }
         if let Some((hit, t)) = self.hover
-            && hit.tooltip().is_some()
+            && (hit.tooltip().is_some() || matches!(hit, Hit::Tab(..)))
             && !self.tooltip_shown
         {
             let due = t + TOOLTIP;
@@ -448,6 +448,9 @@ impl App {
             return None;
         }
         let (hit, _) = self.hover?;
+        if let Hit::Tab(gi, ti) = hit {
+            return self.tab_tooltip(gi, ti);
+        }
         let (text, action) = hit.tooltip()?;
         Some(match action.and_then(|a| self.keymap.hint(a)) {
             Some(k) => format!("{text}  ({k})"),
@@ -505,6 +508,102 @@ impl App {
                 .request_user_attention(Some(UserAttentionType::Informational));
         }
         self.request_redraw();
+    }
+
+    // -------------------------------------------------------------------
+    // RAM por pestaña
+    // -------------------------------------------------------------------
+
+    /// Pasa al hilo de medición los shells vivos y devuelve la etiqueta de
+    /// RAM de cada pestaña (`[grupo][pestaña]`, vacía si aún no hay cifra).
+    pub(super) fn sync_memory(&mut self) -> Vec<Vec<String>> {
+        let on = self.config.show_memory;
+        self.mem.set_active(on);
+        if on {
+            let mut roots: Vec<(PaneId, u32)> = self
+                .panes
+                .iter()
+                .map(|(id, p)| (*id, p.session.pid()))
+                .filter(|(_, pid)| *pid != 0)
+                .collect();
+            roots.sort_unstable();
+            self.mem.set_roots(roots);
+        }
+        self.ws
+            .groups
+            .iter()
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .map(|t| match self.tab_usage(t) {
+                        Some(u) if on => crate::procmem::format_bytes(u.total),
+                        _ => String::new(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// RAM de una pestaña: la suma de sus paneles, con el desglose unido por nombre.
+    fn tab_usage(&self, tab: &crate::workspace::Tab) -> Option<crate::procmem::Usage> {
+        let mut found = false;
+        let mut total = 0;
+        let mut procs: Vec<(String, u32, u64)> = Vec::new();
+        for id in tab.layout.panes() {
+            let Some(u) = self.mem_snap.panes.get(&id) else {
+                continue;
+            };
+            found = true;
+            total += u.total;
+            for (name, n, b) in &u.procs {
+                match procs.iter_mut().find(|p| &p.0 == name) {
+                    Some(p) => {
+                        p.1 += n;
+                        p.2 += b;
+                    }
+                    None => procs.push((name.clone(), *n, *b)),
+                }
+            }
+        }
+        procs.sort_by_key(|p| std::cmp::Reverse(p.2));
+        procs.truncate(4);
+        found.then_some(crate::procmem::Usage { total, procs })
+    }
+
+    /// Chips de RAM de la barra de estado: pestaña con foco y warprust.
+    pub(super) fn status_memory(&self) -> Option<crate::ui::MemStatus> {
+        if !self.config.show_memory || !self.mem.supported() || self.mem_snap.own == 0 {
+            return None;
+        }
+        use crate::procmem::format_bytes;
+        let tab = self.ws.tab().and_then(|t| self.tab_usage(t)).map(|u| {
+            let top: Vec<_> = u.procs.into_iter().take(3).collect();
+            let detail = crate::procmem::Usage {
+                total: 0,
+                procs: top,
+            }
+            .breakdown();
+            (format_bytes(u.total), detail)
+        });
+        Some(crate::ui::MemStatus {
+            tab,
+            own: format_bytes(self.mem_snap.own),
+            all: format_bytes(self.mem_snap.all),
+        })
+    }
+
+    /// Tooltip de una pestaña: su RAM con el desglose por proceso.
+    fn tab_tooltip(&self, gi: usize, ti: usize) -> Option<String> {
+        if !self.config.show_memory {
+            return None;
+        }
+        let tab = self.ws.groups.get(gi)?.tabs.get(ti)?;
+        let u = self.tab_usage(tab)?;
+        Some(format!(
+            "RAM {}: {}",
+            crate::procmem::format_bytes(u.total),
+            u.breakdown()
+        ))
     }
 
     /// Segunda línea de la tarjeta de una pestaña: la rama git (como Warp)
@@ -642,6 +741,7 @@ impl App {
             },
             toggle("Barra lateral de grupos", "sidebar", self.sidebar),
             toggle("Barra de estado", "status_bar", c.status_bar),
+            toggle("RAM por pestaña", "show_memory", c.show_memory),
             toggle(
                 "Confirmar antes de cerrar",
                 "confirm_close",
