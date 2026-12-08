@@ -1801,6 +1801,7 @@ impl ApplicationHandler<UserEvent> for App {
                     || self.escape_selection(&event)
                     || self.ctrl_c_copies(&event)
                     || self.keyboard_select(&event)
+                    || self.delete_selection(&event)
                 {
                     return;
                 }

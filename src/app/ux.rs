@@ -110,6 +110,113 @@ impl App {
         self.kbd_sel = None;
     }
 
+    /// Retroceso o Supr con texto marcado dentro del comando que se está
+    /// escribiendo: lo borra. Se mueve el cursor del shell al final de lo
+    /// marcado con flechas y se envían tantos retrocesos como caracteres, así
+    /// funciona con cualquier editor de línea (bash, zsh, PowerShell, cmd).
+    pub(super) fn delete_selection(&mut self, event: &winit::event::KeyEvent) -> bool {
+        use alacritty_terminal::term::cell::Flags;
+        use winit::keyboard::{Key, NamedKey};
+        if !matches!(
+            event.logical_key,
+            Key::Named(NamedKey::Backspace | NamedKey::Delete)
+        ) {
+            return false;
+        }
+        let m = self.modifiers;
+        if m.control_key() || m.alt_key() || m.super_key() {
+            return false;
+        }
+        let Some(id) = self.ws.focused() else {
+            return false;
+        };
+        let Some(p) = self.panes.get(&id) else {
+            return false;
+        };
+        let report = p.session.report();
+        if report.busy {
+            return false;
+        }
+        let Some((sline, scol, hist)) = report.input_start else {
+            return false;
+        };
+        let mut term = p.session.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let Some(range) = term.selection.as_ref().and_then(|s| s.to_range(&term)) else {
+            return false;
+        };
+        let grid = term.grid();
+        let now = grid.history_size();
+        let sline = sline - (now - hist.min(now)) as i32;
+        let cols = grid.columns();
+        let bottom = grid.screen_lines() as i32 - 1;
+        let cur = grid.cursor.point;
+        if sline < -(now as i32) || sline > cur.line.0 {
+            return false;
+        }
+        // Última línea de la entrada: la del cursor y las que continúan.
+        let mut last = cur.line.0;
+        while last < bottom && grid[Line(last)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+            last += 1;
+        }
+        // Celdas de cada carácter de la entrada, en orden.
+        let mut chars: Vec<Point> = Vec::new();
+        for line in sline..=last {
+            let from = if line == sline { scol } else { 0 };
+            for c in from..cols {
+                let cell = &grid[Line(line)][Column(c)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    chars.push(Point::new(Line(line), Column(c)));
+                }
+            }
+        }
+        // Sin los espacios finales (que no son texto), salvo hasta el cursor.
+        while let Some(pt) = chars.last() {
+            if *pt >= cur && grid[pt.line][pt.column].c == ' ' {
+                chars.pop();
+            } else {
+                break;
+            }
+        }
+        let inside = |pt: &Point| {
+            if range.is_block {
+                pt.line >= range.start.line
+                    && pt.line <= range.end.line
+                    && pt.column >= range.start.column.min(range.end.column)
+                    && pt.column <= range.start.column.max(range.end.column)
+            } else {
+                *pt >= range.start && *pt <= range.end
+            }
+        };
+        let Some(a) = chars.iter().position(inside) else {
+            return false;
+        };
+        let b = chars.iter().rposition(inside).map_or(a, |i| i + 1);
+        let at = chars.iter().take_while(|pt| **pt < cur).count();
+        let app = term.mode().contains(TermMode::APP_CURSOR);
+        let (right, left) = if app {
+            ("\x1bOC", "\x1bOD")
+        } else {
+            ("\x1b[C", "\x1b[D")
+        };
+        let mut bytes = String::new();
+        if b > at {
+            bytes.push_str(&right.repeat(b - at));
+        } else {
+            bytes.push_str(&left.repeat(at - b));
+        }
+        bytes.push_str(&"\x7f".repeat(b - a));
+        term.selection = None;
+        term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+        drop(term);
+        p.session.write(bytes.into_bytes());
+        self.kbd_sel = None;
+        self.request_redraw();
+        true
+    }
+
     /// Ctrl+Shift+flechas marca texto desde el cursor del shell:
     /// izquierda/derecha de carácter en carácter, arriba/abajo de línea en
     /// línea. Luego Ctrl+C o Ctrl+Shift+C copian.
