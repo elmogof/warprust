@@ -227,6 +227,8 @@ pub struct View<'a> {
     pub tab_query: Option<&'a str>,
     /// Segunda línea de cada pestaña (rama o carpeta).
     pub subtitles: &'a [Vec<String>],
+    /// RAM de cada pestaña («1.4 GB»; vacía si no se mide).
+    pub mem: &'a [Vec<String>],
 }
 
 /// Fila de texto centrada verticalmente en `row`.
@@ -546,9 +548,28 @@ pub fn draw_sidebar(
             };
             let tty = card.y + pad;
             frame.text(font, x, tty, &view.titles[gi][ti], fg, max);
+            // RAM de la pestaña, a la derecha de la segunda línea. Un GB o
+            // más se resalta: suele ser un servidor de desarrollo olvidado.
+            let mem = view
+                .mem
+                .get(gi)
+                .and_then(|g| g.get(ti))
+                .map_or("", |s| s.as_str());
+            let mem_w = if mem.is_empty() {
+                0
+            } else {
+                mem.chars().count() as u32 * m.cw
+            };
+            let mut sub_max = max;
+            if mem_w > 0 && mem_w + 4 * m.cw <= max {
+                let heavy = mem.ends_with("GB");
+                let col = if heavy { t.ansi[3] } else { mix(fg, bg, 120) };
+                frame.text(font, x + (max - mem_w) as i32, tty + ch, mem, col, mem_w);
+                sub_max = max - mem_w - m.cw;
+            }
             let sub = &view.subtitles[gi][ti];
             if !sub.is_empty() {
-                frame.text(font, x, tty + ch, sub, mix(fg, bg, 90), max);
+                frame.text(font, x, tty + ch, sub, mix(fg, bg, 90), sub_max);
             }
             if view.errors[gi][ti] {
                 activity_dot(frame, m, card, close_x - cw / 2, t.ansi[1]);
@@ -1567,11 +1588,22 @@ pub fn draw_explorer(
     visible
 }
 
+/// RAM para la barra de estado.
+pub struct MemStatus {
+    /// Pestaña con foco: total y desglose («node ×3 1.2 GB · java 300 MB»).
+    pub tab: Option<(String, String)>,
+    /// warprust solo.
+    pub own: String,
+    /// warprust y todo lo que ha lanzado (lo que suma el Administrador de tareas).
+    pub all: String,
+}
+
 pub struct StatusView<'a> {
     pub dir: Option<String>,
     pub git: Option<&'a GitInfo>,
     pub node: Option<&'a str>,
     pub last_exit: Option<i32>,
+    pub mem: Option<&'a MemStatus>,
     pub theme: &'a Theme,
     pub accent: u32,
 }
@@ -1608,17 +1640,6 @@ pub fn draw_status(
     };
     let mut x = area.x + m.pad as i32;
     let gap = m.cw as i32;
-
-    // A la derecha: último comando.
-    if let Some(code) = v.last_exit {
-        let (s, c) = if code == 0 {
-            ("✓ ok".to_string(), t.ansi[2])
-        } else {
-            (format!("✗ salida {code}"), t.ansi[1])
-        };
-        let w = (s.chars().count() as u32 + 2) * m.cw;
-        chip(frame, font, area.right() - (w + m.pad) as i32, &[(&s, c)]);
-    }
 
     if let Some(dir) = &v.dir {
         x += chip(frame, font, x, &[(dir, t.foreground)]) + gap;
@@ -1657,7 +1678,85 @@ pub fn draw_status(
         }
     }
     if let Some(node) = v.node {
-        chip(frame, font, x, &[("node ", t.muted), (node, t.ansi[2])]);
+        x += chip(frame, font, x, &[("node ", t.muted), (node, t.ansi[2])]) + gap;
+    }
+
+    // A la derecha: último comando y, a su izquierda, la RAM.
+    let mut right = area.right() - m.pad as i32;
+    let width = |parts: &[(&str, u32)]| {
+        let cells: usize = parts.iter().map(|(s, _)| s.chars().count()).sum();
+        ((cells as u32).min(60) * m.cw + 2 * m.cw) as i32
+    };
+    if let Some(code) = v.last_exit {
+        let (s, c) = if code == 0 {
+            ("✓ ok".to_string(), t.ansi[2])
+        } else {
+            (format!("✗ salida {code}"), t.ansi[1])
+        };
+        let parts = [(s.as_str(), c)];
+        right -= width(&parts);
+        chip(frame, font, right, &parts);
+        right -= gap;
+    }
+    // Sin pisar los chips de la izquierda.
+    let half = x;
+    if let Some(mem) = v.mem {
+        // De más a menos detalle; se usa la primera combinación que cabe.
+        // La RAM de la pestaña tiene prioridad sobre la de warprust.
+        let app_full = [
+            ("warprust ", t.muted),
+            (mem.own.as_str(), t.foreground),
+            (" · total ", t.muted),
+            (mem.all.as_str(), t.foreground),
+        ];
+        let app_short = [("warprust ", t.muted), (mem.own.as_str(), t.foreground)];
+        let (total, detail) = mem
+            .tab
+            .as_ref()
+            .map_or(("", ""), |(a, b)| (a.as_str(), b.as_str()));
+        let col = if total.ends_with("GB") {
+            t.ansi[3]
+        } else {
+            t.foreground
+        };
+        let tab_full = [
+            ("pestaña ", t.muted),
+            (total, col),
+            ("  ", t.muted),
+            (detail, t.muted),
+        ];
+        let tab_short = [("pestaña ", t.muted), (total, col)];
+        let has_tab = !total.is_empty();
+        let has_detail = has_tab && !detail.is_empty();
+        type Parts<'p> = &'p [(&'p str, u32)];
+        let none: Parts<'_> = &[];
+        let options: [(Parts<'_>, Parts<'_>, bool); 6] = [
+            (&tab_full, &app_full, has_detail),
+            (&tab_short, &app_full, has_tab),
+            (&tab_full, &app_short, has_detail),
+            (&tab_short, &app_short, has_tab),
+            (&tab_short, none, has_tab),
+            (none, &app_short, true),
+        ];
+        let w = |parts: &[(&str, u32)]| {
+            if parts.is_empty() {
+                0
+            } else {
+                width(parts) + gap
+            }
+        };
+        if let Some((tab, app, _)) = options
+            .iter()
+            .find(|(tab, app, ok)| *ok && right + gap - w(tab) - w(app) >= half)
+        {
+            for parts in [*app, *tab] {
+                if !parts.is_empty() {
+                    right -= width(parts);
+                    chip(frame, font, right, parts);
+                    right -= gap;
+                }
+            }
+        }
     }
     frame.reset_clip();
 }

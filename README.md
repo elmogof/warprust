@@ -72,6 +72,13 @@ funcione bien en equipos de desarrollo que ya cargan Docker, Node, navegadores e
   última pestaña cerrada (`Ctrl+Shift+Z`), zoom por panel (`Ctrl+Alt+=` / `-` / `0`), ajustes sin
   editar TOML (`Ctrl+,`) con recarga en vivo de config.toml y panel de atajos (`F1`).
 - Recuerda tamaño, posición y anchos de los paneles de la ventana.
+- **RAM por pestaña**: cada tarjeta de la barra lateral muestra lo que consume su shell **y todo lo
+  que lanzó** (servidores `node`/webpack, `java`, `cargo`…), resaltado a partir de 1 GB. Al pasar el
+  ratón por la pestaña sale el desglose por proceso, y la barra de estado enseña el de la pestaña
+  con foco junto a la RAM de warprust solo y el total (lo que el Administrador de tareas agrupa bajo
+  «warprust (N)»). En Windows se mide el conjunto de trabajo privado (la columna «Memoria» del
+  Administrador de tareas); en Linux, `RssAnon`. Un hilo que mira cada 3 s y solo redibuja si cambia
+  la cifra; se desactiva con `show_memory = false`.
 - **Selector en línea** como el de Warp: al escribir `cd ` aparece la lista de carpetas (con `..` y
   las usadas hace poco) que se filtra mientras escribes; `↑↓` elige, `Tab` completa y entra en la
   carpeta, `Enter` hace el `cd`. También con archivos (`code`, `vim`, `cat`, `rm`, `git add`…), ramas

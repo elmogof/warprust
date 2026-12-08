@@ -65,7 +65,7 @@ pub struct Session<L: EventListener> {
     pub blocks: SharedBlocks,
     integrated: bool,
     start_dir: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
+    /// PID del shell (0 si no se pudo saber).
     pid: u32,
 }
 
@@ -95,8 +95,10 @@ impl<L: EventListener + Clone + Send + 'static> Session<L> {
             escape_args: true,
         };
         let pty = tty::new(&pty_opts, window_size(size, cell), id)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let pid = pty.child().id();
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, |p| p.get());
 
         let report = SharedReport::default();
         let blocks = SharedBlocks::default();
@@ -119,7 +121,6 @@ impl<L: EventListener + Clone + Send + 'static> Session<L> {
             blocks,
             integrated,
             start_dir,
-            #[cfg(target_os = "linux")]
             pid,
         })
     }
@@ -153,6 +154,11 @@ impl<L: EventListener> Session<L> {
             return Some(d);
         }
         self.start_dir.clone()
+    }
+
+    /// PID del shell, para medir la RAM de su árbol de procesos.
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     /// ¿El shell avisará cuando esté listo (OSC 133)?
