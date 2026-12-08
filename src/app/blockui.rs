@@ -408,7 +408,7 @@ impl App {
         }
     }
 
-    /// Esc con un bloque seleccionado solo quita la selección.
+    /// Esc con un bloque o texto seleccionado solo quita la selección.
     pub(super) fn escape_selection(&mut self, event: &KeyEvent) -> bool {
         if !matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             return false;
@@ -417,6 +417,11 @@ impl App {
             return false;
         };
         if p.view.selected.take().is_some() {
+            self.request_redraw();
+            return true;
+        }
+        // Esc también quita la selección de texto.
+        if p.session.term.lock().selection.take().is_some() {
             self.request_redraw();
             return true;
         }

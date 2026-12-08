@@ -133,10 +133,38 @@ impl App {
         let p = self.panes.get(&id)?;
         let term = p.session.term.lock();
         term.selection.as_ref()?.to_range(&term)?;
-        term.selection_to_string().filter(|s| !s.is_empty())
+        // Las marcas de bloque viven como caracteres invisibles en la
+        // columna 0: no deben llegar al portapapeles.
+        let text: String = term
+            .selection_to_string()?
+            .chars()
+            .filter(|c| !crate::blocks::is_mark_char(*c))
+            .collect();
+        (!text.is_empty()).then_some(text)
     }
 
     /// Copia la selección del panel con foco. `false` si no hay selección.
+    /// Ctrl+C con texto seleccionado copia en vez de interrumpir, como en
+    /// Windows Terminal. Sin selección, Ctrl+C llega al shell como siempre.
+    pub(super) fn ctrl_c_copies(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let m = self.modifiers;
+        if !m.control_key() || m.shift_key() || m.alt_key() || m.super_key() {
+            return false;
+        }
+        let is_c = match &event.logical_key {
+            winit::keyboard::Key::Character(c) => c.eq_ignore_ascii_case("c"),
+            _ => false,
+        };
+        if !is_c || !self.copy_selection() {
+            return false;
+        }
+        if let Some(p) = self.ws.focused().and_then(|id| self.panes.get(&id)) {
+            p.session.term.lock().selection = None;
+        }
+        self.request_redraw();
+        true
+    }
+
     pub(super) fn copy_selection(&mut self) -> bool {
         let Some(text) = self.ws.focused().and_then(|id| self.selection_text(id)) else {
             return false;

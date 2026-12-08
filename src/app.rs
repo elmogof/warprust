@@ -1771,7 +1771,10 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     return self.perform(event_loop, action);
                 }
-                if self.explorer_key(&event) || self.escape_selection(&event) {
+                if self.explorer_key(&event)
+                    || self.escape_selection(&event)
+                    || self.ctrl_c_copies(&event)
+                {
                     return;
                 }
 
