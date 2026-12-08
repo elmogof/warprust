@@ -1,13 +1,135 @@
 //! Carga de la fuente monoespaciada y caché de glifos rasterizados.
 //!
-//! Se usa `fontdb` solo para *encontrar* la fuente del sistema y `fontdue`
-//! para rasterizarla por CPU. Los glifos se rasterizan bajo demanda y se
-//! guardan en una caché pequeña (un mapa de alfa por carácter).
+//! Se usa `fontdb` solo para *encontrar* la fuente del sistema y `ab_glyph`
+//! para rasterizarla por CPU. `ab_glyph` lee el contorno de cada glifo del
+//! archivo cuando hace falta, así que una fuente cuesta lo que pesa el
+//! archivo (`fontdue` preprocesaba los miles de glifos de una Nerd Font y
+//! gastaba decenas de MB por fuente). Los glifos se rasterizan bajo demanda y
+//! se guardan en una caché pequeña (un mapa de alfa por carácter).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use fontdue::{Font, FontSettings, Metrics};
+use ab_glyph::{Font as _, FontVec, PxScale, ScaleFont as _, point};
+
+/// Posición y tamaño de un glifo rasterizado.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Metrics {
+    pub xmin: i32,
+    /// Borde inferior del mapa respecto a la línea base (hacia arriba).
+    pub ymin: i32,
+    pub width: usize,
+    pub height: usize,
+    pub advance_width: f32,
+}
+
+pub struct LineMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+}
+
+/// Una fuente: solo los bytes del archivo; los contornos se leen al dibujar.
+pub struct Font(FontVec);
+
+impl Font {
+    fn from_data(data: Vec<u8>, index: u32) -> Option<Self> {
+        FontVec::try_from_vec_and_index(data, index).ok().map(Font)
+    }
+
+    /// `px` son píxeles por em (como en `fontdue`); `ab_glyph` escala por alto.
+    fn scale(&self, px: f32) -> PxScale {
+        let upem = self.0.units_per_em().unwrap_or(1000.0);
+        PxScale::from(px * self.0.height_unscaled() / upem)
+    }
+
+    pub fn lookup_glyph_index(&self, c: char) -> u16 {
+        self.0.glyph_id(c).0
+    }
+
+    pub fn horizontal_line_metrics(&self, px: f32) -> LineMetrics {
+        let s = self.0.as_scaled(self.scale(px));
+        LineMetrics {
+            ascent: s.ascent(),
+            descent: s.descent(),
+            line_gap: s.line_gap(),
+        }
+    }
+
+    pub fn metrics(&self, c: char, px: f32) -> Metrics {
+        self.raster(c, px, false).0
+    }
+
+    pub fn rasterize(&self, c: char, px: f32) -> (Metrics, Vec<u8>) {
+        self.raster(c, px, true)
+    }
+
+    fn raster(&self, c: char, px: f32, draw: bool) -> (Metrics, Vec<u8>) {
+        let scale = self.scale(px);
+        let id = self.0.glyph_id(c);
+        let mut m = Metrics {
+            advance_width: self.0.as_scaled(scale).h_advance(id),
+            ..Metrics::default()
+        };
+        let glyph = id.with_scale_and_position(scale, point(0.0, 0.0));
+        let Some(og) = self.0.outline_glyph(glyph) else {
+            return (m, Vec::new());
+        };
+        let b = og.px_bounds();
+        m.width = b.width().max(0.0) as usize;
+        m.height = b.height().max(0.0) as usize;
+        m.xmin = b.min.x as i32;
+        m.ymin = -(b.max.y as i32);
+        if !draw {
+            return (m, Vec::new());
+        }
+        let (w, len) = (m.width, m.width * m.height);
+        let mut bitmap = vec![0u8; len];
+        og.draw(|x, y, cov| {
+            let i = y as usize * w + x as usize;
+            if i < len {
+                bitmap[i] = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        });
+        (m, bitmap)
+    }
+}
+
+/// Fuentes de respaldo compartidas por todas las cachés (terminal, interfaz
+/// y zoom de cada panel). Se abren de una en una y solo cuando falta un
+/// glifo: si nunca hace falta un símbolo raro, no se carga ninguna.
+#[derive(Default)]
+struct Fallbacks {
+    /// Archivos por abrir, en orden de preferencia (`None` = aún sin buscar).
+    pending: Option<Vec<(PathBuf, u32)>>,
+    fonts: Vec<Font>,
+}
+
+impl Fallbacks {
+    fn find(&mut self, c: char) -> Option<&Font> {
+        if let Some(i) = self.fonts.iter().position(|f| f.lookup_glyph_index(c) != 0) {
+            return self.fonts.get(i);
+        }
+        let pending = self.pending.get_or_insert_with(fallback_files);
+        while !pending.is_empty() {
+            let (path, index) = pending.remove(0);
+            let Some(font) = std::fs::read(&path)
+                .ok()
+                .and_then(|d| Font::from_data(d, index))
+            else {
+                continue;
+            };
+            let has = font.lookup_glyph_index(c) != 0;
+            self.fonts.push(font);
+            if has {
+                return self.fonts.last();
+            }
+        }
+        None
+    }
+}
 
 /// Familias preferidas, en orden. La primera que exista en el sistema gana.
 const PREFERRED_FAMILIES: &[&str] = &[
@@ -44,9 +166,8 @@ pub struct FontCache {
     pub baseline: i32,
     glyphs: HashMap<(char, bool), Glyph>,
     /// Fuentes de respaldo para símbolos que la principal no tiene (iconos
-    /// de Nerd Font, flechas, emoji...). Se cargan la primera vez que falta
-    /// un glifo, así que no cuestan nada si nunca hacen falta.
-    fallbacks: Option<Rc<Vec<Font>>>,
+    /// de Nerd Font, flechas, emoji...).
+    fallbacks: Rc<RefCell<Fallbacks>>,
 }
 
 /// Familias de respaldo, después de cualquier "Nerd Font" instalada.
@@ -82,7 +203,7 @@ impl FontCache {
             cell_height: 1,
             baseline: 0,
             glyphs: HashMap::new(),
-            fallbacks: None,
+            fallbacks: Rc::default(),
         };
         cache.set_size(px);
         Ok(cache)
@@ -93,10 +214,7 @@ impl FontCache {
         self.px = px.max(4.0);
         self.glyphs.clear();
 
-        let line = self
-            .regular
-            .horizontal_line_metrics(self.px)
-            .expect("la fuente no tiene métricas horizontales");
+        let line = self.regular.horizontal_line_metrics(self.px);
         let advance = self.regular.metrics('M', self.px).advance_width;
 
         self.cell_width = advance.round().max(1.0) as u32;
@@ -122,10 +240,7 @@ impl FontCache {
         if self.regular.lookup_glyph_index(c) != 0 {
             return true;
         }
-        let fallbacks = self
-            .fallbacks
-            .get_or_insert_with(|| Rc::new(load_fallbacks()));
-        fallbacks.iter().any(|f| f.lookup_glyph_index(c) != 0)
+        self.fallbacks.borrow_mut().find(c).is_some()
     }
 
     /// Otra caché del mismo tipo de letra a otro tamaño (zoom de un panel).
@@ -140,7 +255,7 @@ impl FontCache {
             cell_height: 1,
             baseline: 0,
             glyphs: HashMap::new(),
-            fallbacks: self.fallbacks.clone(),
+            fallbacks: Rc::clone(&self.fallbacks),
         };
         c.set_size(px);
         c
@@ -168,18 +283,22 @@ impl FontCache {
         // Separadores Powerline: ocupan todo el alto de la celda para que los
         // segmentos del prompt se unan aunque haya más espacio entre líneas.
         let powerline = matches!(c as u32, 0xE0B0..=0xE0D4);
-        if c.is_control() || c == ' ' || (!powerline && main.lookup_glyph_index(c) != 0) {
+        // Iconos (zona de uso privado: Nerd Fonts): se escalan para ocupar
+        // casi toda la altura de la celda, como en Windows Terminal, sin pasar
+        // de dos celdas de ancho, y se centran. Vengan de la fuente principal
+        // o de una de respaldo.
+        let icon = !powerline && matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
+        let in_main = main.lookup_glyph_index(c) != 0;
+        if c.is_control() || c == ' ' || (!powerline && !icon && in_main) {
             let (metrics, bitmap) = main.rasterize(c, px);
             return Glyph { metrics, bitmap };
         }
-        let fallbacks = self
-            .fallbacks
-            .get_or_insert_with(|| Rc::new(load_fallbacks()));
+        let mut fallbacks = self.fallbacks.borrow_mut();
         if powerline {
-            let font = if main.lookup_glyph_index(c) != 0 {
+            let font = if in_main {
                 Some(&**main)
             } else {
-                fallbacks.iter().find(|f| f.lookup_glyph_index(c) != 0)
+                fallbacks.find(c)
             };
             if let Some(font) = font {
                 let h = font.metrics(c, px).height.max(1) as f32;
@@ -189,11 +308,12 @@ impl FontCache {
                 return Glyph { metrics, bitmap };
             }
         }
-        if let Some(font) = fallbacks.iter().find(|f| f.lookup_glyph_index(c) != 0) {
-            // Iconos (zona de uso privado: Nerd Fonts, Powerline): se escalan
-            // para ocupar casi toda la altura de la celda, como en Windows
-            // Terminal, sin pasar de dos celdas de ancho, y se centran.
-            let icon = matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
+        let font = if in_main {
+            Some(&**main)
+        } else {
+            fallbacks.find(c)
+        };
+        if let Some(font) = font {
             let m = font.metrics(c, px);
             let (w, h) = (m.width.max(1) as f32, m.height.max(1) as f32);
             let scale = if icon {
@@ -216,9 +336,9 @@ impl FontCache {
     }
 }
 
-/// Busca hasta tres fuentes de respaldo: primero una "Nerd Font" (prefiere
-/// las variantes Mono) y luego las familias de símbolos habituales.
-fn load_fallbacks() -> Vec<Font> {
+/// Archivos de respaldo, en orden: primero una "Nerd Font" (prefiere las
+/// variantes Mono) y luego las familias de símbolos habituales.
+fn fallback_files() -> Vec<(PathBuf, u32)> {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
     let mut names: Vec<String> = Vec::new();
@@ -230,16 +350,24 @@ fn load_fallbacks() -> Vec<Font> {
     nerd.sort_by_key(|n| (!n.contains("Mono"), n.len()));
     names.extend(nerd.first().map(|n| n.to_string()));
     names.extend(FALLBACK_FAMILIES.iter().map(|n| n.to_string()));
-    let mut fonts = Vec::new();
+    let mut files = Vec::new();
     for name in &names {
-        if fonts.len() == 3 {
-            break;
-        }
-        if let Some(font) = query(&db, fontdb::Family::Name(name), fontdb::Weight::NORMAL) {
-            fonts.push(font);
+        let Some(id) = db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            ..fontdb::Query::default()
+        }) else {
+            continue;
+        };
+        let Some(face) = db.face(id) else { continue };
+        let path = match &face.source {
+            fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => p.clone(),
+            fontdb::Source::Binary(_) => continue,
+        };
+        if !files.iter().any(|(p, i)| *p == path && *i == face.index) {
+            files.push((path, face.index));
         }
     }
-    fonts
+    files
 }
 
 fn find_mono(db: &fontdb::Database, family: Option<&str>) -> Option<(Font, Option<Font>)> {
@@ -283,15 +411,5 @@ fn query(
 }
 
 fn load_face(db: &fontdb::Database, id: fontdb::ID) -> Option<Font> {
-    db.with_face_data(id, |data, index| {
-        Font::from_bytes(
-            data,
-            FontSettings {
-                collection_index: index,
-                scale: 40.0,
-                ..FontSettings::default()
-            },
-        )
-        .ok()
-    })?
+    db.with_face_data(id, |data, index| Font::from_data(data.to_vec(), index))?
 }

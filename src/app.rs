@@ -170,6 +170,8 @@ pub struct App {
     hover_pane: Option<PaneId>,
     /// Bloque bajo el ratón (muestra sus botones de filtro y menú).
     hover_block: Option<(PaneId, u32)>,
+    /// La fuente tiene iconos de Material Design (se calcula una vez).
+    nerd: Option<bool>,
     window_focused: bool,
     closed_tabs: Vec<ux::ClosedTab>,
     config_watch: Option<notify::RecommendedWatcher>,
@@ -252,6 +254,7 @@ impl App {
             tooltip_shown: false,
             hover_pane: None,
             hover_block: None,
+            nerd: None,
             window_focused: true,
             closed_tabs: Vec::new(),
             config_watch: None,
@@ -1351,7 +1354,12 @@ impl App {
                     .collect()
             })
             .collect();
-        let nerd = self.running.as_mut().is_some_and(|r| r.ui.has('\u{F024B}'));
+        // ¿Hay iconos de Material Design? Se mira una sola vez y solo con el
+        // explorador abierto (buscarlos puede cargar una fuente de respaldo).
+        if self.nerd.is_none() && self.dev.open {
+            self.nerd = self.running.as_mut().map(|r| r.ui.has('\u{F024B}'));
+        }
+        let nerd = self.nerd.unwrap_or(false);
         let drag_label = self.drag_label();
         let tooltip = self.tooltip_text();
         let hover_pane = self.hover_pane;

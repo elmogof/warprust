@@ -13,8 +13,9 @@ alacritty_terminal = "0.26"
 winit = "0.30"
 # Framebuffer por CPU: sin GPU, sin drivers, sin shaders. Memoria mínima.
 softbuffer = "0.4"
-# Rasterizado de glifos.
-fontdue = "0.9"
+# Rasterizado de glifos: lee cada contorno del archivo al dibujarlo, sin
+# preprocesar la fuente entera (una Nerd Font tiene miles de glifos).
+ab_glyph = "0.2"
 # Descubrimiento de fuentes del sistema.
 fontdb = "0.24"
 # Configuración (config.toml), temas y estado de la sesión (state.toml).
