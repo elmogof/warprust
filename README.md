@@ -106,6 +106,8 @@ funcione bien en equipos de desarrollo que ya cargan Docker, Node, navegadores e
 | Bloque anterior / siguiente | `Ctrl+↑` / `Ctrl+↓` (`Esc` quita la selección) |
 | Plegar el bloque / repetirlo | `Ctrl+Shift+K` / `Ctrl+Shift+Enter` |
 | Copiar la salida del bloque | `Ctrl+Shift+C` |
+| Marcar texto con el teclado | `Ctrl+Shift+←/→` (carácter), `Ctrl+Shift+↑/↓` (línea) |
+| Copiar el texto marcado | `Ctrl+C` o `Ctrl+Shift+C` (`Esc` lo desmarca) |
 | Buscar y filtrar | `Ctrl+Shift+F` |
 | Pegar | `Ctrl+Shift+V`, `Mayús+Insert` |
 | Historial del proyecto | `Ctrl+Shift+H` |

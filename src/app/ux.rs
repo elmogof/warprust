@@ -31,6 +31,17 @@ pub(super) const TOAST: Duration = Duration::from_secs(4);
 pub(super) const TOOLTIP: Duration = Duration::from_millis(550);
 const MAX_CLOSED: usize = 20;
 
+/// Borde entre celdas `(línea, columna)` como punto de selección: el borde
+/// `col` es el lado izquierdo de la celda `col`; `columns` es el final de la
+/// línea (lado derecho de la última celda).
+fn edge_side((line, col): (i32, usize), cols: usize) -> (Point, Side) {
+    if col >= cols {
+        (Point::new(Line(line), Column(cols - 1)), Side::Right)
+    } else {
+        (Point::new(Line(line), Column(col)), Side::Left)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragItem {
     Tab(usize, usize),
@@ -96,6 +107,80 @@ impl App {
             term.selection = Some(Selection::new(kind, point, side));
         }
         self.selecting = Some(id);
+        self.kbd_sel = None;
+    }
+
+    /// Ctrl+Shift+flechas marca texto desde el cursor del shell:
+    /// izquierda/derecha de carácter en carácter, arriba/abajo de línea en
+    /// línea. Luego Ctrl+C o Ctrl+Shift+C copian.
+    pub(super) fn keyboard_select(&mut self, event: &winit::event::KeyEvent) -> bool {
+        use winit::keyboard::{Key, NamedKey};
+        let m = self.modifiers;
+        if !(m.control_key() && m.shift_key()) || m.alt_key() || m.super_key() {
+            return false;
+        }
+        let (dl, dc): (i32, i32) = match event.logical_key {
+            Key::Named(NamedKey::ArrowLeft) => (0, -1),
+            Key::Named(NamedKey::ArrowRight) => (0, 1),
+            Key::Named(NamedKey::ArrowUp) => (-1, 0),
+            Key::Named(NamedKey::ArrowDown) => (1, 0),
+            _ => return false,
+        };
+        let Some(id) = self.ws.focused() else {
+            return false;
+        };
+        let Some(p) = self.panes.get(&id) else {
+            return false;
+        };
+        let mut term = p.session.term.lock();
+        let cols = term.columns();
+        let top = -(term.grid().history_size() as i32);
+        let bottom = term.screen_lines() as i32 - 1;
+        // Sin selección (o si la hizo el ratón) se empieza en el cursor.
+        let head = match self.kbd_sel {
+            Some((pane, line, col)) if pane == id && term.selection.is_some() => (line, col),
+            _ => {
+                let cur = term.grid().cursor.point;
+                let anchor = (cur.line.0, cur.column.0.min(cols));
+                let (point, side) = edge_side(anchor, cols);
+                term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+                anchor
+            }
+        };
+        let (mut line, mut col) = head;
+        if dc < 0 {
+            if col > 0 {
+                col -= 1;
+            } else if line > top {
+                line -= 1;
+                col = cols - 1;
+            }
+        } else if dc > 0 {
+            if col < cols {
+                col += 1;
+            } else if line < bottom {
+                line += 1;
+                col = 1.min(cols);
+            }
+        }
+        line = (line + dl).clamp(top, bottom);
+        let (point, side) = edge_side((line, col), cols);
+        if let Some(sel) = term.selection.as_mut() {
+            sel.update(point, side);
+        }
+        // Que el extremo quede a la vista.
+        let lines = term.screen_lines() as i32;
+        let off = term.grid().display_offset() as i32;
+        let row = line + off;
+        if row < 0 {
+            term.scroll_display(alacritty_terminal::grid::Scroll::Delta(-row));
+        } else if row >= lines {
+            term.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines - 1 - row));
+        }
+        drop(term);
+        self.kbd_sel = Some((id, line, col));
+        self.request_redraw();
+        true
     }
 
     pub(super) fn update_selection(&mut self) {

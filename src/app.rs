@@ -161,6 +161,9 @@ pub struct App {
     panel_cells: [u32; 2],
     /// Panel en el que se está seleccionando texto con el ratón.
     selecting: Option<PaneId>,
+    /// Selección con Ctrl+Shift+flechas: panel y extremo móvil (línea y
+    /// borde de columna, de 0 a `columns`).
+    kbd_sel: Option<(PaneId, i32, usize)>,
     tab_drag: Option<ux::TabDrag>,
     panel_drag: Option<u8>,
     /// Paneles ocultos cuyo último comando falló.
@@ -251,6 +254,7 @@ impl App {
             clicks: 0,
             panel_cells,
             selecting: None,
+            kbd_sel: None,
             tab_drag: None,
             panel_drag: None,
             errors: HashSet::new(),
@@ -1796,6 +1800,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.explorer_key(&event)
                     || self.escape_selection(&event)
                     || self.ctrl_c_copies(&event)
+                    || self.keyboard_select(&event)
                 {
                     return;
                 }
